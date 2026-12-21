@@ -1,0 +1,136 @@
+# Runs this extension's own checks on every pull request: `composer test`
+# (parallel-lint, phpcs, minus-x) and `npm test` (grunt: eslint, stylelint,
+# banana). Until now they ran only from the site repos' submodule pre-push
+# hook, which skips them in a worktree, so a change could reach REL1_43
+# without either suite having run.
+#
+# A copy of mediawiki-extensions-CloudflarePurge's `.github/workflows/ci.yml`
+# (on `kolzchut-main`), cut down to what this repository has. The reasons
+# behind each choice are written out there; the short form is kept here.
+# Tracked in kolzchut/kz-infrastructure#2451.
+#
+# WHY HERE. The checks live here and review happens here. The repository is
+# public, so these minutes are free and are not stopped by the organisation's
+# Actions budget.
+#
+# WHY NO MEDIAWIKI, AND NO PHPUNIT. Neither suite needs a wiki install. The
+# PHPUnit tests under tests/phpunit/ (where present) extend MediaWiki's test
+# cases and need MediaWiki core, so they stay out, as CloudflarePurge's
+# integration canary does.
+
+name: CI
+
+on:
+  push:
+    branches:
+      - REL1_43
+  pull_request:
+  # REL1_43 is this repository's default branch, so GitHub offers the manual
+  # trigger here (CloudflarePurge leaves it out only because its default
+  # branch is an upstream mirror).
+  workflow_dispatch:
+
+# The default GITHUB_TOKEN scope is not relied on: this workflow only reads
+# the tree.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  php:
+    name: PHP ${{ matrix.php }}${{ matrix.note }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 8.3 is what production runs, and the only version the full dev
+        # toolchain installs on: mediawiki/mediawiki-codesniffer 52.0.0
+        # requires PHP >= 8.3 (CloudflarePurge pins 51.0.1, whose floor is
+        # 8.2, so its matrix runs 8.2 in full; this one cannot). 8.2 is the
+        # next version up the line, and 8.1 is MediaWiki 1.43's own floor.
+        #
+        # POLARITY: the flag names the REDUCED job and only those jobs set
+        # it, so a future entry that forgets it gets the FULL job. GitHub
+        # coerces an absent key and `false` alike to 0, so only `== true` is
+        # safe.
+        include:
+          - php: '8.3'
+            note: ''
+          # 8.2 and 8.1 drop codesniffer (and minus-x, which needs 8.2 and
+          # checks nothing PHP-version-dependent) and run parallel-lint only,
+          # which parses every file with that version's parser - and the job
+          # name says so. No --ignore-platform-req anywhere: a green job
+          # earned by a toolchain this PHP cannot run would be a false answer.
+          - php: '8.2'
+            note: ' (lint only; no phpcs/minus-x)'
+            lint_only: true
+          - php: '8.1'
+            note: ' (lint only; no phpcs/minus-x)'
+            lint_only: true
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # 2.37.2 (upstream tags are unprefixed; v2.37.2 does not exist)
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: json, mbstring, dom, xml
+          coverage: none
+          tools: composer:v2
+
+      - name: Drop the dev tooling that requires PHP 8.3
+        if: matrix.lint_only == true
+        # A deny-list on purpose: a future dev dependency that also needs 8.3
+        # turns this job red at install instead of silently shrinking it.
+        run: >
+          composer remove --dev --no-update --no-interaction
+          mediawiki/mediawiki-codesniffer mediawiki/minus-x
+
+      - name: Install dependencies
+        # composer.lock is not committed (see .gitignore), so `update` is the
+        # honest verb. Direct dev requirements are exact-pinned in
+        # composer.json, so this is reproducible where it matters.
+        run: composer update --no-interaction --no-progress --prefer-dist
+
+      - name: Audit dependencies for security advisories
+        # Makes Composer's advisory guard ours rather than an unversioned
+        # resolver default (kolzchut/kz-infrastructure#1048). No
+        # --ignore-unreachable: an unreachable advisory database fails the
+        # job instead of printing a green all-clear. Re-run it on a flake.
+        run: |
+          composer --version
+          composer audit --no-interaction
+
+      - name: Static checks (parallel-lint, phpcs, minus-x)
+        if: matrix.lint_only != true
+        run: composer test
+
+      - name: Lint (parallel-lint)
+        if: matrix.lint_only == true
+        # The same parallel-lint invocation `composer test` starts with.
+        run: composer exec -- parallel-lint . --exclude vendor --exclude node_modules
+
+  node:
+    # Not in CloudflarePurge's copy, which runs only the PHP side. This
+    # repository's `npm test` is the other half of what the pre-push hook
+    # runs, so CI runs it too.
+    name: npm test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        # package-lock.json is committed, so `npm ci` installs exactly it.
+        run: npm ci --no-audit --no-fund
+
+      - name: Lint (eslint, stylelint, banana)
+        run: npm test
